@@ -70,8 +70,9 @@ jobs:
           { echo "sha=$SHA"; echo "tag=$tag"; echo "env=$env"; echo "domain=$domain"; echo "floating=$floating"; echo "supabase_url=$url"; } >> "$GITHUB_OUTPUT"
           echo "$REF → $tag ($env)"
 
+  # Controlli Node divisi in tre job paralleli (prima uno solo da ~15 minuti): ognuno rifà npm ci (~45 s, cache npm).
   node:
-    name: Controlli e test (Node)
+    name: Controlli e build (Node)
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -90,28 +91,90 @@ jobs:
         with: { name: "npm ${{ env.NPM_VERSION }}", run: "npm install -g npm@${{ env.NPM_VERSION }} --no-audit --no-fund" }
       - uses: ./.github/actions/quiet
         with: { name: Dipendenze, run: npm ci --no-audit --no-fund }
-      - uses: ./.github/actions/quiet
-        with: { name: npm audit (produzione), run: node scripts/audit-prod.ts }
-      - uses: ./.github/actions/quiet
-        with: { name: Convenzioni di codice, run: npm run check:code }
-      - uses: ./.github/actions/quiet
-        with: { name: Typecheck script, run: npx tsc -p libs/contracts && npm run typecheck:scripts }
       # Valori segnaposto (come nella CI del repository privato): environment del frontend e ambiente dei test del backend.
       - uses: ./.github/actions/quiet
         with:
           name: Environment di prova
           run: printf '%s\n' SUPABASE_URL=https://ci.supabase.invalid SUPABASE_ANON_KEY=ci-anon SUPABASE_SERVICE_ROLE_KEY=ci-service DATABASE_URL=postgres://ci:ci@127.0.0.1:5432/ci API_URL=http://localhost:8788 > .env.ci
       - uses: ./.github/actions/quiet
+        with: { name: npm audit (produzione), run: node scripts/audit-prod.ts }
+      - uses: ./.github/actions/quiet
+        with: { name: Convenzioni di codice, run: npm run check:code }
+      - uses: ./.github/actions/quiet
+        with: { name: Typecheck script, run: npx tsc -p libs/contracts && npm run typecheck:scripts }
+      - uses: ./.github/actions/quiet
         with: { name: Typecheck, run: KAIROSS_ENV=.env.ci npx tsc -p libs/contracts --noEmit && KAIROSS_ENV=.env.ci npm run typecheck }
+      - uses: ./.github/actions/quiet
+        with: { name: Build, run: KAIROSS_ENV=.env.ci npm run build }
+      - if: failure()
+        uses: ./.github/actions/encrypted-log
+        with: { name: log-node }
+
+  test-backend:
+    name: Test backend (Node)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/private-checkout
+        with:
+          sha: ${{ needs.prepare.outputs.sha }}
+          ssh-key: ${{ secrets.KAIROSS_READ_KEY }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+      - uses: ./.github/actions/quiet
+        with: { name: "npm ${{ env.NPM_VERSION }}", run: "npm install -g npm@${{ env.NPM_VERSION }} --no-audit --no-fund" }
+      - uses: ./.github/actions/quiet
+        with: { name: Dipendenze, run: npm ci --no-audit --no-fund }
+      # Valori segnaposto (come nella CI del repository privato): environment del frontend e ambiente dei test del backend.
+      - uses: ./.github/actions/quiet
+        with:
+          name: Environment di prova
+          run: printf '%s\n' SUPABASE_URL=https://ci.supabase.invalid SUPABASE_ANON_KEY=ci-anon SUPABASE_SERVICE_ROLE_KEY=ci-service DATABASE_URL=postgres://ci:ci@127.0.0.1:5432/ci API_URL=http://localhost:8788 > .env.ci
       - uses: ./.github/actions/quiet
         with: { name: Build, run: KAIROSS_ENV=.env.ci npm run build }
       - uses: ./.github/actions/quiet
         with: { name: Test backend, run: KAIROSS_ENV=.env.ci npm run -s test:unit -w @kaiross/backend }
+      - if: failure()
+        uses: ./.github/actions/encrypted-log
+        with: { name: log-test-backend }
+
+  test-frontend:
+    name: Test frontend e widget (Node)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/private-checkout
+        with:
+          sha: ${{ needs.prepare.outputs.sha }}
+          ssh-key: ${{ secrets.KAIROSS_READ_KEY }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+      - uses: ./.github/actions/quiet
+        with: { name: "npm ${{ env.NPM_VERSION }}", run: "npm install -g npm@${{ env.NPM_VERSION }} --no-audit --no-fund" }
+      - uses: ./.github/actions/quiet
+        with: { name: Dipendenze, run: npm ci --no-audit --no-fund }
+      # Valori segnaposto (come nella CI del repository privato): environment del frontend e ambiente dei test del backend.
+      - uses: ./.github/actions/quiet
+        with:
+          name: Environment di prova
+          run: printf '%s\n' SUPABASE_URL=https://ci.supabase.invalid SUPABASE_ANON_KEY=ci-anon SUPABASE_SERVICE_ROLE_KEY=ci-service DATABASE_URL=postgres://ci:ci@127.0.0.1:5432/ci API_URL=http://localhost:8788 > .env.ci
+      - uses: ./.github/actions/quiet
+        with: { name: Contratti, run: npx tsc -p libs/contracts }
       - uses: ./.github/actions/quiet
         with: { name: Test frontend e widget, run: KAIROSS_ENV=.env.ci npm test -w @kaiross/frontend -- --watch=false && KAIROSS_ENV=.env.ci npm test -w @kaiross/widget }
       - if: failure()
         uses: ./.github/actions/encrypted-log
-        with: { name: log-node }
+        with: { name: log-test-frontend }
 
   ingest:
     name: Ingest (Python)
@@ -143,11 +206,12 @@ jobs:
         uses: ./.github/actions/encrypted-log
         with: { name: log-ingest }
 
-  # Build e push (una volta sola, dopo i test). Cache degli strati nelle stesse immagini private di ghcr (tag
-  # buildcache-…), non nella cache di GitHub Actions.
+  # Build e push in parallelo ai test: solo il tag della versione (uat-…, sha-…, vX.Y.Z), che nessuno installa finché
+  # i controlli non sono passati (il deploy li aspetta tutti). I tag mobili (uat, main) li sposta il job «promote» solo
+  # dopo i controlli. Cache degli strati nelle stesse immagini private di ghcr (tag buildcache-…).
   image:
     name: Immagine ${{ matrix.image.name }}
-    needs: [prepare, node, ingest]
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -182,7 +246,7 @@ jobs:
           name: Build e push
           run: |
             img=ghcr.io/mancu9917/kaiross-$NAME
-            tags=(-t "$img:$TAG"); [ -n "$FLOATING" ] && tags+=(-t "$img:$FLOATING")
+            tags=(-t "$img:$TAG")
             cache=$img:buildcache; args=(--build-arg "KAIROSS_VERSION=$TAG")
             if [ "$NAME" = web ]; then
               cache=$img:buildcache-$ENV_NAME
@@ -213,11 +277,42 @@ jobs:
         uses: ./.github/actions/encrypted-log
         with: { name: "log-image-${{ matrix.image.name }}" }
 
+  # Tag mobili (uat, main) sulle immagini appena costruite, solo con tutti i controlli passati: copia del manifest nel
+  # registro, senza ricostruire.
+  promote:
+    name: Tag ${{ needs.prepare.outputs.floating }}
+    needs: [prepare, node, test-backend, test-frontend, ingest, image]
+    if: needs.prepare.outputs.floating != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag mobili
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          FLOATING: ${{ needs.prepare.outputs.floating }}
+        run: |
+          for name in api web ingest; do
+            img=ghcr.io/mancu9917/kaiross-$name
+            docker buildx imagetools create -t "$img:$FLOATING" "$img:$TAG" > /dev/null
+          done
+          echo "$TAG → $FLOATING"
+
   # Deploy sul server: la chiave può eseguire solo /srv/kaiross/deploy/remote-deploy.sh (comando forzato), che sceglie lo
   # stack dal tag (uat-… → /srv/kaiross-uat), controlla la salute e in caso di errore torna al tag precedente.
   deploy:
     name: Deploy su ${{ needs.prepare.outputs.domain }}
-    needs: [prepare, image]
+    needs: [prepare, node, test-backend, test-frontend, ingest, image, promote]
+    # promote non gira per i tag vX.Y.Z (nessun tag mobile): il deploy vuole tutti i controlli e le immagini riusciti.
+    if: >-
+      ${{ !cancelled() && needs.node.result == 'success' && needs.test-backend.result == 'success'
+      && needs.test-frontend.result == 'success' && needs.ingest.result == 'success' && needs.image.result == 'success'
+      && (needs.promote.result == 'success' || needs.promote.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
