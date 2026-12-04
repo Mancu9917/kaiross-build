@@ -1,0 +1,24 @@
+name: SDK di Memdoria
+description: >-
+  Scarica in src/vendor i pacchetti firmati dell'SDK di Memdoria (scripts/sdk-scarica.ts del repository privato: manifesto
+  firmato da Memdoria, peso e sha256 di ogni file) con il token di scarico del rivenditore. Senza output; i commit di prima
+  della 0.4.0 hanno l'SDK in vendor/ e non scaricano niente. Serve Node 22.6 o più (setup-node prima).
+inputs:
+  token:
+    description: Token di scarico del rivenditore (MEMDORIA_SDK_TOKEN)
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MEMDORIA_SDK_TOKEN: ${{ inputs.token }}
+      run: |
+        set +x
+        cd src
+        if [ ! -f scripts/sdk-scarica.ts ]; then echo "SDK nel repository"; exit 0; fi
+        if node scripts/sdk-scarica.ts > /dev/null 2>&1; then
+          echo "SDK di Memdoria scaricato e verificato"
+        else
+          echo "::error::scarico dell'SDK di Memdoria non riuscito (token, versione o firma)"; exit 1
+        fi

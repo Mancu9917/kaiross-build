@@ -87,10 +87,15 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: src/package-lock.json
+      - uses: ./.github/actions/memdoria-sdk
+        with: { token: "${{ secrets.MEMDORIA_SDK_TOKEN }}" }
       - uses: ./.github/actions/quiet
         with: { name: "npm ${{ env.NPM_VERSION }}", run: "npm install -g npm@${{ env.NPM_VERSION }} --no-audit --no-fund" }
       - uses: ./.github/actions/quiet
         with: { name: Dipendenze, run: npm ci --no-audit --no-fund }
+      # L'SDK di Memdoria non resta nella cache di npm, che setup-node salva nella cache delle Actions.
+      - uses: ./.github/actions/quiet
+        with: { name: SDK fuori dalla cache di npm, run: "for k in $(npm cache ls 2>/dev/null | grep -F memdoria-sdk || true); do npm cache clean \"$k\"; done" }
       # Valori segnaposto (come nella CI del repository privato): environment del frontend e ambiente dei test del backend.
       - uses: ./.github/actions/quiet
         with:
@@ -126,10 +131,15 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: src/package-lock.json
+      - uses: ./.github/actions/memdoria-sdk
+        with: { token: "${{ secrets.MEMDORIA_SDK_TOKEN }}" }
       - uses: ./.github/actions/quiet
         with: { name: "npm ${{ env.NPM_VERSION }}", run: "npm install -g npm@${{ env.NPM_VERSION }} --no-audit --no-fund" }
       - uses: ./.github/actions/quiet
         with: { name: Dipendenze, run: npm ci --no-audit --no-fund }
+      # L'SDK di Memdoria non resta nella cache di npm, che setup-node salva nella cache delle Actions.
+      - uses: ./.github/actions/quiet
+        with: { name: SDK fuori dalla cache di npm, run: "for k in $(npm cache ls 2>/dev/null | grep -F memdoria-sdk || true); do npm cache clean \"$k\"; done" }
       # Valori segnaposto (come nella CI del repository privato): environment del frontend e ambiente dei test del backend.
       - uses: ./.github/actions/quiet
         with:
@@ -159,10 +169,15 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: src/package-lock.json
+      - uses: ./.github/actions/memdoria-sdk
+        with: { token: "${{ secrets.MEMDORIA_SDK_TOKEN }}" }
       - uses: ./.github/actions/quiet
         with: { name: "npm ${{ env.NPM_VERSION }}", run: "npm install -g npm@${{ env.NPM_VERSION }} --no-audit --no-fund" }
       - uses: ./.github/actions/quiet
         with: { name: Dipendenze, run: npm ci --no-audit --no-fund }
+      # L'SDK di Memdoria non resta nella cache di npm, che setup-node salva nella cache delle Actions.
+      - uses: ./.github/actions/quiet
+        with: { name: SDK fuori dalla cache di npm, run: "for k in $(npm cache ls 2>/dev/null | grep -F memdoria-sdk || true); do npm cache clean \"$k\"; done" }
       # Valori segnaposto (come nella CI del repository privato): environment del frontend e ambiente dei test del backend.
       - uses: ./.github/actions/quiet
         with:
@@ -187,6 +202,10 @@ jobs:
         with:
           sha: ${{ needs.prepare.outputs.sha }}
           ssh-key: ${{ secrets.KAIROSS_READ_KEY }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: "${{ env.NODE_VERSION }}" }
+      - uses: ./.github/actions/memdoria-sdk
+        with: { token: "${{ secrets.MEMDORIA_SDK_TOKEN }}" }
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -227,6 +246,10 @@ jobs:
         with:
           sha: ${{ needs.prepare.outputs.sha }}
           ssh-key: ${{ secrets.KAIROSS_READ_KEY }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: "${{ env.NODE_VERSION }}" }
+      - uses: ./.github/actions/memdoria-sdk
+        with: { token: "${{ secrets.MEMDORIA_SDK_TOKEN }}" }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
