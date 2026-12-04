@@ -1,0 +1,54 @@
+name: Sveglia ai commit
+
+# Il cron ogni 5 minuti di watch.yml su GitHub non è affidabile: le esecuzioni programmate vengono ritardate o saltate
+# (il 04/12/2026 una sola in tutta la mattina), e un push su uat restava senza build per ore. Questo lavoro resta acceso
+# fino a quasi 6 ore (repository pubblico: minuti gratuiti), ogni 2 minuti legge gli id di uat, main e dei tag v* del
+# repository privato (solo ls-remote, chiave di sola lettura) e, se qualcosa è cambiato, avvia watch.yml, che decide cosa
+# costruire. Alla fine riavvia se stesso; il cron qui sotto lo riaccende se la catena si interrompe.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+# Un solo giro acceso: i lanci in più restano in attesa (al massimo uno) e partono quando il giro finisce.
+concurrency:
+  group: poll
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    name: Commit nuovi ogni 2 minuti
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - env:
+          KEY: ${{ secrets.KAIROSS_READ_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set +x
+          install -m 700 -d ~/.ssh
+          key=$(mktemp ~/.ssh/poll.XXXXXX)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$KEY" > "$key"; chmod 600 "$key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+          refs() {
+            GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+              git ls-remote git@github.com:Mancu9917/kaiross.git 'refs/heads/uat' 'refs/heads/main' 'refs/tags/v*' 2>/dev/null | sort
+          }
+          # Al primo giro watch.yml parte sempre: copre i push arrivati mentre la catena era ferma.
+          last=""
+          end=$((SECONDS + 345 * 60))
+          while [ "$SECONDS" -lt "$end" ]; do
+            now=$(refs) || now=""
+            if [ -n "$now" ] && [ "$now" != "$last" ]; then
+              echo "$(date -u +%H:%M) commit nuovi: avvio il controllo"
+              gh workflow run watch.yml && last=$now
+            fi
+            sleep 120
+          done
+          gh workflow run poll.yml
