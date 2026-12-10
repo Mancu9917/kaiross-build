@@ -1,0 +1,114 @@
+name: Operazioni ambienti dedicati
+
+# Deploy, riavvio e stato degli ambienti dedicati che non hanno il deploy automatico di build.yml:
+#   emi        VM di EMI, namespace kaiross-emi, immagini emi-<commit> (build del ramo rilascio-emi-vm)
+#   vanoncini  VM condivisa, namespace kaiross-vanoncini, immagini vX.Y.Z (web vX.Y.Z-vanoncini)
+# Ogni VM ha una chiave SSH dedicata che può eseguire solo deploy/remote-ops.sh <namespace> (comando forzato in
+# authorized_keys di root): lo script accetta solo «status», «restart <deployment>» e «deploy <tag>», controlla la salute
+# e in caso di errore torna da solo alla versione precedente. Il log è pubblico: solo nomi, tag e stato.
+# Avvio (anche dal Turno nel cloud):
+#   gh api -X POST repos/Mancu9917/kaiross-build/actions/workflows/ops.yml/dispatches -f ref=main \
+#     -f 'inputs[target]=emi' -f 'inputs[action]=status'
+#   … -f 'inputs[action]=restart' -f 'inputs[deployment]=ingest'
+#   … -f 'inputs[action]=deploy' -f 'inputs[tag]=emi-<commit di 7 caratteri>'   (vanoncini: vX.Y.Z)
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Ambiente"
+        type: choice
+        options: [emi, vanoncini]
+        required: true
+      action:
+        description: "Operazione"
+        type: choice
+        options: [status, restart, deploy]
+        default: status
+        required: true
+      tag:
+        description: "Solo deploy: emi-<commit> per EMI, vX.Y.Z per Vanoncini"
+        required: false
+      deployment:
+        description: "Solo restart: nome del deployment (api, jobs, ingest, web, …)"
+        required: false
+
+run-name: ops ${{ inputs.target }} ${{ inputs.action }} ${{ inputs.tag }}${{ inputs.deployment }}
+
+permissions:
+  contents: read
+  actions: read
+  packages: read
+
+jobs:
+  ops:
+    name: ${{ inputs.action }} ${{ inputs.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Un'operazione alla volta per ambiente; quelle in coda aspettano.
+    concurrency:
+      group: ops-${{ inputs.target }}
+      cancel-in-progress: false
+    steps:
+      - name: Comando
+        id: c
+        env:
+          TARGET: ${{ inputs.target }}
+          ACTION: ${{ inputs.action }}
+          TAG: ${{ inputs.tag }}
+          DEPLOYMENT: ${{ inputs.deployment }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set +x
+          case "$ACTION" in
+            status) cmd=status ;;
+            restart)
+              [[ "$DEPLOYMENT" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "::error::deployment non valido"; exit 1; }
+              cmd="restart $DEPLOYMENT" ;;
+            deploy)
+              case "$TARGET" in
+                emi) [[ "$TAG" =~ ^emi-[0-9a-f]{7,40}$ ]] || { echo "::error::per emi il tag è emi-<commit>"; exit 1; }
+                     ref=rilascio-emi-vm; sha=${TAG#emi-}; web=$TAG ;;
+                vanoncini) [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::per vanoncini il tag è vX.Y.Z"; exit 1; }
+                     ref=$TAG; sha=""; web=$TAG-vanoncini ;;
+              esac
+              # Solo build finite con successo (controlli e immagini): run-name di build.yml «<ref> <commit>».
+              ok=$(gh run list --workflow build.yml --limit 200 --json displayTitle,conclusion \
+                --jq ".[] | select(.conclusion == \"success\") | .displayTitle" | grep -cE "^$ref ${sha}" || true)
+              [ "$ok" -gt 0 ] || { echo "::error::nessuna build riuscita di $ref ${sha} in build.yml"; exit 1; }
+              echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1
+              for i in "kaiross-api:$TAG" "kaiross-ingest:$TAG" "kaiross-web:$web"; do
+                docker manifest inspect "ghcr.io/mancu9917/$i" >/dev/null 2>&1 || { echo "::error::immagine $i assente su ghcr"; exit 1; }
+              done
+              cmd="deploy $TAG" ;;
+          esac
+          echo "cmd=$cmd" >> "$GITHUB_OUTPUT"
+          echo "$TARGET: $cmd"
+
+      - name: Sul server
+        env:
+          SSH_KEY: ${{ inputs.target == 'emi' && secrets.OPS_EMI_SSH_KEY || secrets.OPS_VANONCINI_SSH_KEY }}
+          SSH_HOST: ${{ inputs.target == 'emi' && secrets.OPS_EMI_HOST || secrets.OPS_VANONCINI_HOST }}
+          SSH_KNOWN_HOSTS: ${{ inputs.target == 'emi' && secrets.OPS_EMI_KNOWN_HOSTS || secrets.OPS_VANONCINI_KNOWN_HOSTS }}
+          CMD: ${{ steps.c.outputs.cmd }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +x
+          [ -n "$SSH_KEY" ] && [ -n "$SSH_HOST" ] && [ -n "$SSH_KNOWN_HOSTS" ] || { echo "::error::segreti SSH dell'ambiente mancanti"; exit 1; }
+          install -m 700 -d ~/.ssh
+          key=$(mktemp ~/.ssh/ops.XXXXXX)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$key"; chmod 600 "$key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # Lo script stampa solo nomi, tag e stato; il token (solo per deploy) va su stdin e non resta sul server.
+          if [ "${CMD%% *}" = deploy ]; then input=$GHCR_TOKEN; else input=""; fi
+          printf '%s' "$input" | ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            -o ServerAliveInterval=30 -o ConnectTimeout=20 "root@$SSH_HOST" "$CMD"
+
+      - name: Controllo dall'esterno
+        if: inputs.action != 'status'
+        env:
+          URL: ${{ inputs.target == 'emi' && secrets.OPS_EMI_URL || secrets.OPS_VANONCINI_URL }}
+        run: |
+          [ -n "$URL" ] || { echo "::warning::indirizzo dell'ambiente non configurato"; exit 0; }
+          curl -fsS -o /dev/null --retry 10 --retry-delay 6 --retry-all-errors "$URL/api/health/ready" && echo "${{ inputs.target }}: pronto"

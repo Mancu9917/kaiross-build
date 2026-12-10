@@ -4,6 +4,9 @@ name: Build e rilascio
 # con una chiave di sola lettura e nessun passo ne pubblica l'output (azioni quiet ed encrypted-log).
 #   ramo uat             → immagini uat-<commit>        → uat.kaiross.ch  (Supabase staging)
 #   ramo main o tag vX.Y.Z → immagini sha-<commit>/vX.Y.Z → app.kaiross.ch (Supabase main)
+#   ramo rilascio-emi-vm → immagini emi-<commit> (web con il Supabase di EMI, ingest con i modelli Florence e Whisper),
+#                          nessun deploy: lo lancia ops.yml (target emi)
+#   ogni tag vX.Y.Z costruisce anche il web vX.Y.Z-vanoncini (Supabase di Vanoncini), nessun deploy: ops.yml (target vanoncini)
 # Avvio: watch.yml (ogni 5 minuti, quando su uat, main o un tag c'è un commit non ancora costruito) oppure a mano.
 on:
   repository_dispatch:
@@ -11,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Ramo (uat, main) o tag (vX.Y.Z) del repository privato"
+        description: "Ramo (uat, main, rilascio-emi-vm) o tag (vX.Y.Z) del repository privato"
         required: true
       sha:
         description: "Commit (facoltativo: senza, l'ultimo del ramo o del tag)"
@@ -39,15 +42,18 @@ jobs:
       domain: ${{ steps.t.outputs.domain }}
       floating: ${{ steps.t.outputs.floating }}
       supabase_url: ${{ steps.t.outputs.supabase_url }}
+      deploy: ${{ steps.t.outputs.deploy }}
+      vanoncini: ${{ steps.t.outputs.vanoncini }}
     steps:
       - id: t
         env:
           KEY: ${{ secrets.KAIROSS_READ_KEY }}
           REF: ${{ github.event.client_payload.ref_name || inputs.ref }}
           SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+          EMI_SUPABASE_URL: ${{ vars.EMI_SUPABASE_URL }}
         run: |
           set +x
-          case "$REF" in uat|main|v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::ref non ammesso: $REF"; exit 1 ;; esac
+          case "$REF" in uat|main|rilascio-emi-vm|v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::ref non ammesso: $REF"; exit 1 ;; esac
           case "$REF" in *[!a-zA-Z0-9._-]*) echo "::error::ref non valido"; exit 1 ;; esac
           if [ -z "$SHA" ]; then
             install -m 700 -d ~/.ssh; printf '%s\n' "$KEY" > ~/.ssh/k && chmod 600 ~/.ssh/k
@@ -59,16 +65,21 @@ jobs:
           case "$REF" in
             uat) tag=uat-${SHA::7}; env=uat ;;
             main) tag=sha-${SHA::7}; env=production ;;
+            rilascio-emi-vm) tag=emi-${SHA::7}; env=emi ;;
             *) tag=$REF; env=production ;;
           esac
-          if [ "$env" = uat ]; then
-            domain=uat.kaiross.ch; floating=uat; url=https://rzahyqwgfubvzhxhhqzt.supabase.co
-          else
-            domain=app.kaiross.ch; floating=main; url=https://ozzzukhygejueiwpupfp.supabase.co
-          fi
-          [ "$REF" = main ] || [ "$REF" = uat ] || floating=""
-          { echo "sha=$SHA"; echo "tag=$tag"; echo "env=$env"; echo "domain=$domain"; echo "floating=$floating"; echo "supabase_url=$url"; } >> "$GITHUB_OUTPUT"
-          echo "$REF → $tag ($env)"
+          deploy=true; vanoncini=false
+          case "$env" in
+            uat) domain=uat.kaiross.ch; floating=uat; url=https://rzahyqwgfubvzhxhhqzt.supabase.co ;;
+            emi) domain=emi; floating=emi; url=$EMI_SUPABASE_URL; deploy=false ;;
+            *) domain=app.kaiross.ch; floating=main; url=https://ozzzukhygejueiwpupfp.supabase.co ;;
+          esac
+          case "$REF" in main|uat|rilascio-emi-vm) ;; *) floating="" ;; esac
+          case "$REF" in v[0-9]*) vanoncini=true ;; esac
+          [ "$env" != emi ] || [[ "$url" =~ ^https://[a-z0-9]+\.supabase\.co$ ]] || { echo "::error::variabile EMI_SUPABASE_URL mancante"; exit 1; }
+          { echo "sha=$SHA"; echo "tag=$tag"; echo "env=$env"; echo "domain=$domain"; echo "floating=$floating"; echo "supabase_url=$url"
+            echo "deploy=$deploy"; echo "vanoncini=$vanoncini"; } >> "$GITHUB_OUTPUT"
+          echo "$REF → $tag ($env, deploy $deploy)"
 
   # Controlli Node divisi in tre job paralleli (prima uno solo da ~15 minuti): ognuno rifà npm ci (~45 s, cache npm).
   node:
@@ -265,16 +276,24 @@ jobs:
           FLOATING: ${{ needs.prepare.outputs.floating }}
           SUPABASE_URL: ${{ needs.prepare.outputs.supabase_url }}
           SENTRY_DSN: ${{ vars.WEB_SENTRY_DSN }}
+          EMI_KEY: ${{ vars.EMI_SUPABASE_ANON_KEY }}
         with:
           name: Build e push
           run: |
             img=ghcr.io/mancu9917/kaiross-$NAME
             tags=(-t "$img:$TAG")
             cache=$img:buildcache; args=(--build-arg "KAIROSS_VERSION=$TAG")
+            # EMI: cache a parte (ramo diverso) e ingest con i modelli di foto e audio dell'SDK già nell'immagine.
+            if [ "$ENV_NAME" = emi ]; then
+              cache=$img:buildcache-emi
+              [ "$NAME" != ingest ] || args+=(--build-arg "MODELLI_MEDIA=florence whisper")
+            fi
             if [ "$NAME" = web ]; then
               cache=$img:buildcache-$ENV_NAME
               # Chiave pubblica di Supabase dell'ambiente (finisce nel bundle del browser).
-              if [ "$ENV_NAME" = uat ]; then key=sb_publishable_z6GwI3ssQAMqI9ReqmcclA_haPHMq2e; else key=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im96enp1a2h5Z2VqdWVpd3B1cGZwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA1Mzg4MjksImV4cCI6MjEwNjExNDgyOX0.AFnbgj4okMkugVslRsfG2csqrprWltbsiyFv-fr5PGs; fi
+              if [ "$ENV_NAME" = uat ]; then key=sb_publishable_z6GwI3ssQAMqI9ReqmcclA_haPHMq2e
+              elif [ "$ENV_NAME" = emi ]; then key=$EMI_KEY; [[ "$key" == sb_publishable_* ]] || { echo "chiave publishable di EMI mancante"; exit 1; }
+              else key=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im96enp1a2h5Z2VqdWVpd3B1cGZwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA1Mzg4MjksImV4cCI6MjEwNjExNDgyOX0.AFnbgj4okMkugVslRsfG2csqrprWltbsiyFv-fr5PGs; fi
               # Chunk della versione installata nello stesso ambiente da tenere nell'immagine (alla prima build non c'è).
               prev=scratch; docker manifest inspect "$img:${FLOATING:-main}" >/dev/null 2>&1 && prev=$img:${FLOATING:-main}
               args+=(--build-arg "SUPABASE_URL=$SUPABASE_URL" --build-arg "SUPABASE_ANON_KEY=$key" --build-arg "SENTRY_DSN=$SENTRY_DSN"
@@ -299,6 +318,71 @@ jobs:
       - if: failure()
         uses: ./.github/actions/encrypted-log
         with: { name: "log-image-${{ matrix.image.name }}" }
+
+  # Web di Vanoncini (ambiente dedicato sulla VM condivisa) per ogni tag vX.Y.Z: stesso commit, URL e chiave publishable
+  # del suo Supabase (variabili del repository). Nessun deploy: lo lancia ops.yml (target vanoncini, tag vX.Y.Z).
+  image-vanoncini:
+    name: Immagine web Vanoncini
+    needs: prepare
+    if: needs.prepare.outputs.vanoncini == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/private-checkout
+        with:
+          sha: ${{ needs.prepare.outputs.sha }}
+          ssh-key: ${{ secrets.KAIROSS_READ_KEY }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: "${{ env.NODE_VERSION }}" }
+      - uses: ./.github/actions/memdoria-sdk
+        with: { token: "${{ secrets.MEMDORIA_SDK_TOKEN }}" }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/quiet
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SUPABASE_URL: ${{ vars.VANONCINI_SUPABASE_URL }}
+          KEY: ${{ vars.VANONCINI_SUPABASE_ANON_KEY }}
+          SENTRY_DSN: ${{ vars.WEB_SENTRY_DSN }}
+        with:
+          name: Build e push
+          run: |
+            [[ "$SUPABASE_URL" =~ ^https://[a-z0-9]+\.supabase\.co$ && "$KEY" == sb_publishable_* ]] || { echo "variabili di Vanoncini mancanti"; exit 1; }
+            img=ghcr.io/mancu9917/kaiross-web
+            prev=scratch; docker manifest inspect "$img:vanoncini" >/dev/null 2>&1 && prev=$img:vanoncini
+            docker buildx build --platform linux/amd64 --progress=plain --push -f frontend/app/Dockerfile -t "$img:$TAG-vanoncini" \
+              --build-arg "KAIROSS_VERSION=$TAG" --build-arg "SUPABASE_URL=$SUPABASE_URL" --build-arg "SUPABASE_ANON_KEY=$KEY" \
+              --build-arg "SENTRY_DSN=$SENTRY_DSN" --build-arg "SENTRY_ENVIRONMENT=vanoncini" --build-arg "PREVIOUS_WEB_IMAGE=$prev" \
+              --label "org.opencontainers.image.title=kaiross-web" \
+              --cache-from "type=registry,ref=$img:buildcache-vanoncini" --cache-to "type=registry,ref=$img:buildcache-vanoncini,mode=max,image-manifest=true" .
+      - if: failure()
+        uses: ./.github/actions/encrypted-log
+        with: { name: log-image-vanoncini }
+
+  # Tag mobile «vanoncini» (base dei chunk della build successiva) solo con tutti i controlli passati.
+  promote-vanoncini:
+    name: Tag vanoncini
+    needs: [prepare, node, test-backend, test-frontend, ingest, image-vanoncini]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag mobile
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          docker buildx imagetools create -t ghcr.io/mancu9917/kaiross-web:vanoncini "ghcr.io/mancu9917/kaiross-web:$TAG-vanoncini" > /dev/null
+          echo "$TAG-vanoncini → vanoncini"
 
   # Tag mobili (uat, main) sulle immagini appena costruite, solo con tutti i controlli passati: copia del manifest nel
   # registro, senza ricostruire.
@@ -332,8 +416,9 @@ jobs:
     name: Deploy su ${{ needs.prepare.outputs.domain }}
     needs: [prepare, node, test-backend, test-frontend, ingest, image, promote]
     # promote non gira per i tag vX.Y.Z (nessun tag mobile): il deploy vuole tutti i controlli e le immagini riusciti.
+    # Ambienti dedicati (rilascio-emi-vm → deploy false): solo immagini, il deploy lo lancia ops.yml.
     if: >-
-      ${{ !cancelled() && needs.node.result == 'success' && needs.test-backend.result == 'success'
+      ${{ !cancelled() && needs.prepare.outputs.deploy == 'true' && needs.node.result == 'success' && needs.test-backend.result == 'success'
       && needs.test-frontend.result == 'success' && needs.ingest.result == 'success' && needs.image.result == 'success'
       && (needs.promote.result == 'success' || needs.promote.result == 'skipped') }}
     runs-on: ubuntu-latest
