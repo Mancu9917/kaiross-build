@@ -1,0 +1,118 @@
+name: Migrazioni
+
+# Migrazioni del database (backend/supabase/migrations del repository privato) su un ambiente scelto, con lo script del
+# progetto (scripts/db-migrate.ts: una transazione per file, registro in supabase_migrations.schema_migrations).
+# Lo lancia il turno con:
+#   gh api -X POST repos/Mancu9917/kaiross-build/actions/workflows/migrate.yml/dispatches -f ref=main \
+#     -F inputs[target]=staging|prod|emi|vanoncini|fermas -F inputs[action]=status|migrate [-F inputs[ref]=uat|main|rilascio-emi-vm]
+# Ogni ambiente prende le migrazioni solo dal suo ramo: staging da uat, produzione da uat (prima del merge) o main,
+# Vanoncini e Fermas da main, EMI solo da rilascio-emi-vm (le migrazioni di EMI non vanno mai su staging).
+# DATABASE_URL nei secret DB_URL_<AMBIENTE> (URL del session pooler di Supabase): il job controlla che punti al progetto
+# giusto prima di collegarsi. Nel log solo conteggi e versioni; l'output completo, se fallisce, va nel log cifrato.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Ambiente
+        required: true
+        type: choice
+        options: [staging, prod, emi, vanoncini, fermas]
+      action:
+        description: status (cosa manca) o migrate (applica)
+        required: true
+        type: choice
+        options: [status, migrate]
+      ref:
+        description: Ramo del repository privato (vuoto = quello dell'ambiente)
+        required: false
+
+run-name: migrazioni ${{ inputs.target }} ${{ inputs.action }} ${{ inputs.ref }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: ${{ inputs.action }} su ${{ inputs.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - id: t
+        name: Ambiente e ramo
+        env:
+          TARGET: ${{ inputs.target }}
+          REF: ${{ inputs.ref }}
+          KEY: ${{ secrets.KAIROSS_READ_KEY }}
+        run: |
+          set +x
+          case "$TARGET" in
+            staging)   project=rzahyqwgfubvzhxhhqzt; allowed="uat" ;;
+            prod)      project=ozzzukhygejueiwpupfp; allowed="main uat" ;;
+            emi)       project=xwsybrokhcfsrrvfctxs; allowed="rilascio-emi-vm" ;;
+            vanoncini) project=pklnvjcrtrpdgfscdvjw; allowed="main" ;;
+            fermas)    project=ejqayaydgxyqzcfrlxjw; allowed="main" ;;
+            *) echo "::error::ambiente non ammesso"; exit 1 ;;
+          esac
+          [ -n "$REF" ] || REF=${allowed%% *}
+          case " $allowed " in *" $REF "*) ;; *) echo "::error::$TARGET prende le migrazioni solo da: $allowed"; exit 1 ;; esac
+          install -m 700 -d ~/.ssh; printf '%s\n' "$KEY" > ~/.ssh/k && chmod 600 ~/.ssh/k
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+          SHA=$(GIT_SSH_COMMAND="ssh -i $HOME/.ssh/k -o IdentitiesOnly=yes" git ls-remote git@github.com:Mancu9917/kaiross.git "refs/heads/$REF" 2>/dev/null | head -1 | cut -f1)
+          rm -f ~/.ssh/k
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit non trovato per $REF"; exit 1; }
+          echo "project=$project" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "$TARGET da $REF ${SHA::7}"
+      - uses: ./.github/actions/private-checkout
+        with:
+          sha: ${{ steps.t.outputs.sha }}
+          ssh-key: ${{ secrets.KAIROSS_READ_KEY }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "26"
+      - uses: ./.github/actions/quiet
+        with:
+          name: pg
+          # Solo il client Postgres, fuori dal monorepo: lo script lo trova in src/node_modules.
+          run: |
+            v=$(node -p "require('./package-lock.json').packages['node_modules/pg'].version")
+            mkdir -p "$RUNNER_TEMP/pg" && cd "$RUNNER_TEMP/pg" && npm init -y > /dev/null
+            npm install --no-audit --no-fund --ignore-scripts "pg@$v"
+            ln -s "$RUNNER_TEMP/pg/node_modules" "$GITHUB_WORKSPACE/src/node_modules"
+      - name: Migrazioni
+        env:
+          ACTION: ${{ inputs.action }}
+          TARGET: ${{ inputs.target }}
+          PROJECT: ${{ steps.t.outputs.project }}
+          DB_URL: >-
+            ${{ inputs.target == 'staging' && secrets.DB_URL_STAGING
+            || inputs.target == 'prod' && secrets.DB_URL_PROD
+            || inputs.target == 'emi' && secrets.DB_URL_EMI
+            || inputs.target == 'vanoncini' && secrets.DB_URL_VANONCINI
+            || inputs.target == 'fermas' && secrets.DB_URL_FERMAS || '' }}
+        run: |
+          set +x
+          [ -n "$DB_URL" ] || { echo "::error::manca il secret DB_URL_${TARGET^^}"; exit 1; }
+          # Il secret deve puntare al progetto dell'ambiente (db.<ref>.supabase.co o utente postgres.<ref> del pooler).
+          case "$DB_URL" in *"$PROJECT"*) ;; *) echo "::error::DB_URL_${TARGET^^} non punta al progetto $PROJECT"; exit 1 ;; esac
+          envf=$(mktemp -p "$RUNNER_TEMP"); log=$(mktemp -p "$RUNNER_TEMP")
+          printf 'DATABASE_URL=%s\n' "$DB_URL" > "$envf"
+          if (cd src && KAIROSS_ENV="$envf" node scripts/db-migrate.ts "$ACTION") > "$log" 2>&1; then ok=1; else ok=0; fi
+          rm -f "$envf"
+          # Nel log pubblico: conteggi e versioni, senza nomi di file né messaggi del database.
+          grep -E 'migrazioni,|da applicare:|applicata:|ERRORE in|nel database ma non nei file' "$log" \
+            | sed -E 's#^[^:]*: ([0-9]+ migrazioni)#\1#; s#([0-9]{14})_[^ :]*\.sql#\1#g; s#(ERRORE in [0-9]{14}):.*#\1#' || true
+          if [ "$ok" = 1 ]; then
+            echo "$TARGET: $ACTION riuscito"
+          else
+            { echo "=== migrazioni $TARGET"; cat "$log"; } >> "$RUNNER_TEMP/failed.log"
+            echo "::error::$TARGET: $ACTION non riuscito (dettaglio nel log cifrato del run)"; exit 1
+          fi
+      - if: always()
+        uses: ./.github/actions/encrypted-log
+        with: { name: "log-migrazioni-${{ inputs.target }}" }
