@@ -11,6 +11,8 @@ name: Operazioni ambienti dedicati
 #     -f 'inputs[target]=emi' -f 'inputs[action]=status'
 #   … -f 'inputs[action]=restart' -f 'inputs[deployment]=ingest'
 #   … -f 'inputs[action]=deploy' -f 'inputs[tag]=emi-<commit di 7 caratteri>'   (vanoncini: vX.Y.Z)
+#   … -f 'inputs[action]=deploy' -f 'inputs[tag]=emi-<commit>' -f 'inputs[deployment]=web'   (solo quel deployment:
+#     per esempio il web mentre l'ingest lavora, senza riavviare ingest, catalogatore e jobs)
 on:
   workflow_dispatch:
     inputs:
@@ -29,7 +31,7 @@ on:
         description: "Solo deploy: emi-<commit> per EMI, vX.Y.Z per Vanoncini"
         required: false
       deployment:
-        description: "Solo restart: nome del deployment (api, jobs, ingest, web, …)"
+        description: "Restart: deployment da riavviare (api, jobs, ingest, web, …). Deploy: facoltativo, aggiorna solo quel deployment"
         required: false
 
 run-name: ops ${{ inputs.target }} ${{ inputs.action }} ${{ inputs.tag }}${{ inputs.deployment }}
@@ -80,7 +82,11 @@ jobs:
               for i in "kaiross-api:$TAG" "kaiross-ingest:$TAG" "kaiross-web:$web"; do
                 docker manifest inspect "ghcr.io/mancu9917/$i" >/dev/null 2>&1 || { echo "::error::immagine $i assente su ghcr"; exit 1; }
               done
-              cmd="deploy $TAG" ;;
+              cmd="deploy $TAG"
+              if [ -n "$DEPLOYMENT" ]; then
+                [[ "$DEPLOYMENT" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "::error::deployment non valido"; exit 1; }
+                cmd="$cmd $DEPLOYMENT"
+              fi ;;
           esac
           echo "cmd=$cmd" >> "$GITHUB_OUTPUT"
           echo "$TARGET: $cmd"
